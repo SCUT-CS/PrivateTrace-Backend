@@ -2,26 +2,55 @@
 
 [简体中文](README.zh-CN.md)
 
-Spring Boot web prototype for privacy-preserving contact tracing, developed as part of a 2023 Pandeng Program project. It combines trajectory upload and query endpoints with a browser-based Baidu Maps demo.
+This Spring Boot prototype asks a systems question: how many trajectory files must a server open before it can test for proximity? A B+ tree filters by time, then the service loads encrypted candidates and delegates spatial comparisons to PrivateTrace. The 2023 Pandeng Program project includes a Baidu Maps interface.
 
-![PrivateTrace web interface](img/4.png)
+![Web interface · 系统界面](img/4.png)
 
-## How it works
+## One query across four requests
 
-A custom B+ tree indexes trajectory start times and narrows queries to candidates whose time spans overlap. That filtering step reduces the input to encrypted spatial comparisons. See the [index implementation](PriTLD/src/main/java/cn/edu/scut/priloc/mapper/) and the [trajectory service](PriTLD/src/main/java/cn/edu/scut/priloc/service/). The controller under `/priloc` exposes demo operations for viewing, uploading, encrypting, querying, and checking trajectories.
-
-![System architecture](img/5.png)
-
-## Run locally
-
-Use JDK 17 and Maven. The backend depends on the `cn.edu.scut:PriLoc:1.0` artifact, so clone the [Java core](https://github.com/liukanshan1/PrivateTrace-Core) and install it into your local Maven repository first. Building that artifact from source also requires the Java core's `sg.smu.securecom` dependency, which the public checkout does not include.
-
-```sh
-# In the PrivateTrace-Core checkout
-mvn install
-
-# From the PrivateTrace-Backend root
-mvn -f PriTLD/pom.xml spring-boot:run
+```mermaid
+sequenceDiagram
+    participant UI as Browser
+    participant API as doController
+    participant DB as BTreePlus / TreeUtils
+    participant Core as CCircleTree
+    UI->>API: POST /priloc/upload/{userId}
+    API-->>UI: Trajectory
+    UI->>API: GET /priloc/encrypt/{userId}
+    API-->>UI: EncTrajectory
+    UI->>API: /priloc/query/{userId}
+    API->>DB: Find overlapping intervals
+    DB-->>API: Candidate paths and encrypted trajectories
+    API->>Core: Compare candidates
+    Core-->>API: Query result
+    API-->>UI: Boolean
+    UI->>API: GET /priloc/check/{userId}
+    API-->>UI: Trajectories for review
 ```
 
-Open `http://localhost:8080/`. The [static frontend](PriTLD/src/main/resources/static/) includes the map demo. Use your own Baidu Maps API configuration if the map does not render. The [controller](PriTLD/src/main/java/cn/edu/scut/priloc/web/controller/doController.java) and dataset utilities in [the application package](PriTLD/src/main/java/cn/edu/scut/priloc/) show the expected test data and routes. Use sample trajectories for local experiments.
+The [controller](PriTLD/src/main/java/cn/edu/scut/priloc/web/controller/doController.java) uses HTTP session state. Keep the same session cookie and `userId` throughout. Upload accepts a multipart file and converts coordinates from WGS84 to BD-09 for display. Query consumes the encrypted session entry and saves candidate paths. Check consumes the plaintext entry and candidate list. To repeat a full query, start again with upload.
+
+## Why the scan starts before the query
+
+Suppose the query runs from 10:00 to 10:20. A trajectory that starts at 09:50 and ends at 10:05 overlaps for five minutes. Searching only for starts after 10:00 would miss it. [BTreePlus.find](PriTLD/src/main/java/cn/edu/scut/priloc/mapper/BTreePlus.java) tracks the longest stored duration `L` and starts the search at `queryStart − L`. It walks linked leaves and applies these conditions.
+
+```text
+queryStart - L <= candidateStart < queryEnd
+candidateEnd > queryStart
+candidateUserId != queryUserId
+```
+
+| Candidate | Outcome | Reason |
+| --- | --- | --- |
+| 09:50–10:05 | Keep | Starts earlier but overlaps |
+| 09:50–10:00 | Skip | Only touches the start |
+| 10:15–10:30 | Keep | Extends past the query |
+| 10:20–10:30 | Skip | Only touches the end |
+
+The table assumes different users. A longer maximum duration broadens the scan. The service still has to test spatial proximity for every retained candidate. [Index diagram](img/1.png) · [Overlap cases](img/2.png) · [System architecture](img/5.png)
+
+## Local setup and compatibility
+
+1. Use JDK 17, Maven and a compatible `cn.edu.scut:PriLoc:1.0` artifact. The [service](PriTLD/src/main/java/cn/edu/scut/priloc/service/impl/EncTrajectoryServiceImpl.java) expects a Boolean result from `CCircleTree.run()`. The [public Java core](https://github.com/liukanshan1/PrivateTrace-Core/blob/main/src/main/java/Priloc/protocol/CCircleTree.java) declares `void run()` and also needs `sg.smu.securecom`. Resolve both issues before building the pair.
+2. In [application.yml](PriTLD/src/main/resources/application.yml), replace the Windows paths for Tomcat and the active `fzy` profile. Set `tree.db-path`, `tree.data-path` and `tree.temp-path` for encrypted data, plaintext data and uploads. [TreeUtils](PriTLD/src/main/java/cn/edu/scut/priloc/util/TreeUtils.java) expects a serialized `tree.txt` with matching files. Review [the database builder](PriTLD/src/main/java/cn/edu/scut/priloc/createDataBase.java) before preparing a disposable test dataset.
+3. Once those prerequisites are met, run `mvn -f PriTLD/pom.xml spring-boot:run` and visit `http://localhost:8080/`. Configure Baidu Maps in the [static frontend](PriTLD/src/main/resources/static/). `GET /priloc/showAll` lists index entries. A positive query can add a record to the test database.
